@@ -90,6 +90,25 @@ def database():
             """)
             connection.execute("DROP TABLE attempts")
             connection.execute("ALTER TABLE attempts_new RENAME TO attempts")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(attempts)")}
+        if "job_id" not in columns:
+            connection.execute("ALTER TABLE attempts ADD COLUMN job_id TEXT")
+            connection.execute("ALTER TABLE attempts ADD COLUMN attempt_number INTEGER")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id),
+                destination TEXT NOT NULL, target_url TEXT NOT NULL, scenario TEXT NOT NULL,
+                status TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL, next_attempt_at REAL NOT NULL,
+                lease_until REAL, claim_token TEXT, last_error TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+        """)
+        connection.execute("CREATE INDEX IF NOT EXISTS jobs_due ON jobs(status, next_attempt_at)")
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS attempt_per_job
+            ON attempts(job_id, attempt_number)
+        """)
         connection.commit()
         yield connection
         connection.commit()
@@ -104,6 +123,7 @@ class InboxInput(BaseModel):
 class ReplayInput(BaseModel):
     scenario: Literal["success", "failure"] = "success"
     destination: str = "demo"
+    max_attempts: int = Field(default=3, ge=1, le=5)
 
 
 def event_dict(row):
@@ -188,8 +208,23 @@ def list_attempts(event_id: str):
         )]
 
 
-@app.post("/api/events/{event_id}/replay", status_code=201)
-async def replay(event_id: str, payload: ReplayInput):
+@app.get("/api/events/{event_id}/jobs")
+def list_jobs(event_id: str):
+    with database() as db:
+        if not db.execute("SELECT 1 FROM events WHERE id = ?", (event_id,)).fetchone():
+            raise HTTPException(404, "Event not found")
+        return [public_job(dict(row)) for row in db.execute(
+            "SELECT * FROM jobs WHERE event_id = ? ORDER BY created_at DESC LIMIT 100",
+            (event_id,),
+        )]
+
+
+def public_job(job):
+    return {key: value for key, value in job.items() if key not in {"claim_token", "lease_until"}}
+
+
+@app.post("/api/events/{event_id}/replay", status_code=202)
+def replay(event_id: str, payload: ReplayInput):
     with database() as db:
         event = db.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
     if event is None:
@@ -199,13 +234,34 @@ async def replay(event_id: str, payload: ReplayInput):
         raise HTTPException(422, "Destination is not configured")
     if payload.destination != "demo" and payload.scenario != "success":
         raise HTTPException(422, "Failure simulation is only available for the built-in demo")
+    timestamp = now()
+    job = {
+        "id": uuid4().hex, "event_id": event_id, "destination": payload.destination,
+        "target_url": (f"http://demo/demo/receiver?scenario={payload.scenario}"
+                       if payload.destination == "demo" else configured[payload.destination]),
+        "scenario": payload.scenario, "status": "queued", "attempt_count": 0,
+        "max_attempts": payload.max_attempts, "next_attempt_at": time.time(),
+        "lease_until": None, "claim_token": None, "last_error": None,
+        "created_at": timestamp, "updated_at": timestamp,
+    }
+    with database() as db:
+        db.execute("""
+            INSERT INTO jobs VALUES (
+                :id, :event_id, :destination, :target_url, :scenario, :status,
+                :attempt_count, :max_attempts, :next_attempt_at, :lease_until,
+                :claim_token, :last_error, :created_at, :updated_at
+            )
+        """, job)
+    return public_job(job)
+
+
+async def deliver(job, event):
+    """Make one bounded delivery. The worker owns persistence and retries."""
     # Never forward original credentials/signatures or follow redirects.
     content_type = json.loads(event["headers"]).get("content-type", "application/octet-stream")
     started = time.perf_counter()
     status_code, response_body, error = None, "", None
-    is_demo = payload.destination == "demo"
-    url = (f"http://demo/demo/receiver?scenario={payload.scenario}" if is_demo
-           else configured[payload.destination])
+    is_demo = job["destination"] == "demo"
     try:
         async with asyncio.timeout(DELIVERY_TIMEOUT):
             async with httpx.AsyncClient(
@@ -213,8 +269,10 @@ async def replay(event_id: str, payload: ReplayInput):
                 timeout=DELIVERY_TIMEOUT, follow_redirects=False, trust_env=False,
             ) as client:
                 async with client.stream(
-                    "POST", url, content=bytes(event["body"]),
-                    headers={"content-type": content_type, "x-hooksmith-event-id": event_id},
+                    "POST", job["target_url"], content=bytes(event["body"]),
+                    headers={"content-type": content_type,
+                             "x-hooksmith-event-id": event["id"],
+                             "x-hooksmith-job-id": job["id"]},
                 ) as response:
                     status_code = response.status_code
                     preview = bytearray()
@@ -229,19 +287,14 @@ async def replay(event_id: str, payload: ReplayInput):
         error = "Delivery timed out after 5 seconds; the receiver may still have processed it."
     except httpx.RequestError:
         error = "Network delivery failed; check that the receiver is running and reachable."
-    attempt = {
-        "id": uuid4().hex, "event_id": event_id, "scenario": payload.scenario,
+    return {
+        "id": uuid4().hex, "event_id": event["id"], "scenario": job["scenario"],
         "status_code": status_code,
         "duration_ms": round((time.perf_counter() - started) * 1000),
         "response_body": response_body, "created_at": now(),
-        "destination": payload.destination, "error": error,
+        "destination": job["destination"], "error": error,
+        "job_id": job["id"], "attempt_number": job["attempt_count"],
     }
-    with database() as db:
-        db.execute(
-            "INSERT INTO attempts VALUES (:id, :event_id, :scenario, :status_code, "
-            ":duration_ms, :response_body, :created_at, :destination, :error)", attempt
-        )
-    return attempt
 
 
 @app.post("/demo/receiver")

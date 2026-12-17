@@ -5,8 +5,10 @@ import './style.css'
 
 type InboxRecord = { id: string; name: string; created_at: string }
 type EventRecord = { id: string; method: string; body: string; headers: Record<string, string>; created_at: string; size_bytes: number }
-type Attempt = { id: string; status_code: number | null; scenario: string; duration_ms: number; response_body: string; created_at: string; destination: string; error: string | null }
+type Attempt = { id: string; status_code: number | null; scenario: string; duration_ms: number; response_body: string; created_at: string; destination: string; error: string | null; job_id: string | null; attempt_number: number | null }
 type Destination = { id: string; url: string | null }
+type Job = { id: string; destination: string; target_url: string; status: 'queued' | 'running' | 'retrying' | 'delivered' | 'failed'; attempt_count: number; max_attempts: number; next_attempt_at: number; last_error: string | null }
+const jobLabels = { queued: 'Queued', running: 'Delivering', retrying: 'Waiting to retry', delivered: 'Delivered', failed: 'Failed — stopped' }
 
 async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, body === undefined ? undefined : {
@@ -35,6 +37,8 @@ function App() {
   const [events, setEvents] = useState<EventRecord[]>([])
   const [eventId, setEventId] = useState('')
   const [attempts, setAttempts] = useState<Attempt[]>([])
+  const [jobs, setJobs] = useState<Job[]>([])
+  const [maxAttempts, setMaxAttempts] = useState(3)
   const [destinations, setDestinations] = useState<Destination[]>([])
   const [destination, setDestination] = useState('demo')
   const [name, setName] = useState('')
@@ -67,13 +71,25 @@ function App() {
     return () => { active = false; clearInterval(timer) }
   }, [inboxId])
   useEffect(() => {
-    setAttempts([])
+    setAttempts([]); setJobs([])
     if (!eventId) return
     let active = true
-    api<Attempt[]>(`/api/events/${eventId}/attempts`).then(items => {
-      if (active) setAttempts(items)
-    }).catch(err => { if (active) setError(err.message) })
-    return () => { active = false }
+    let timer: ReturnType<typeof setTimeout>
+    const refresh = async () => {
+      try {
+        const [attemptItems, jobItems] = await Promise.all([
+          api<Attempt[]>(`/api/events/${eventId}/attempts`),
+          api<Job[]>(`/api/events/${eventId}/jobs`),
+        ])
+        if (active) { setAttempts(attemptItems); setJobs(jobItems) }
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : 'Could not refresh delivery progress')
+      } finally {
+        if (active) timer = setTimeout(refresh, 1000)
+      }
+    }
+    refresh()
+    return () => { active = false; clearTimeout(timer) }
   }, [eventId])
 
   async function perform(action: () => Promise<void>) {
@@ -99,8 +115,8 @@ function App() {
   }
   async function replay(scenario: 'success' | 'failure') {
     await perform(async () => {
-      await api(`/api/events/${eventId}/replay`, { scenario, destination })
-      setAttempts(await api<Attempt[]>(`/api/events/${eventId}/attempts`))
+      const job = await api<Job>(`/api/events/${eventId}/replay`, { scenario, destination, max_attempts: maxAttempts })
+      setJobs(current => [job, ...current.filter(item => item.id !== job.id)])
     })
   }
 
@@ -139,24 +155,42 @@ function App() {
               <pre className="payload">{tab === 'payload' ? pretty(event.body) : JSON.stringify(event.headers, null, 2)}</pre>
               <div className="replay-box">
                 <h3><Play size={15}/> Replay this event</h3>
-                <p>Resend the original body. Each delivery is saved as a separate attempt.</p>
+                <p>Queue the original body for delivery. Temporary failures retry automatically.</p>
                 <label className="destination-label" htmlFor="destination">Destination</label>
                 <select id="destination" value={destination} disabled={busy} onChange={e => setDestination(e.target.value)}>
                   <option value="demo">Built-in demo</option>
                   {destinations.filter(item => item.id !== 'demo').map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
                 </select>
                 <p className="destination-url">{destination === 'demo' ? 'Runs inside Hooksmith' : destinations.find(item => item.id === destination)?.url}</p>
+                <label className="destination-label" htmlFor="max-attempts">Maximum attempts, including the first delivery</label>
+                <select id="max-attempts" value={maxAttempts} disabled={busy} onChange={e => setMaxAttempts(Number(e.target.value))}>
+                  <option value={1}>1 — no retries</option>
+                  <option value={3}>3 — retry after 2s, then 4s</option>
+                  <option value={5}>5 — retry after 2s, 4s, 8s, then 16s</option>
+                </select>
                 <div className="replay-actions">
-                  <button disabled={busy || !destinations.length} onClick={() => replay('success')}><Play size={14}/>{busy ? 'Working…' : destination === 'demo' ? 'Replay → 200' : 'Send webhook'}</button>
-                  {destination === 'demo' && <button className="failure" disabled={busy} onClick={() => replay('failure')}><Zap size={14}/> Simulate → 500</button>}
+                  <button disabled={busy || !destinations.length} onClick={() => replay('success')}><Play size={14}/>{busy ? 'Queueing…' : 'Queue delivery'}</button>
+                  {destination === 'demo' && <button className="failure" disabled={busy} onClick={() => replay('failure')}><Zap size={14}/> Queue failure → 500</button>}
                 </div>
-                <p>One delivery per click · 5-second timeout · no automatic retries</p>
+                <p>One job per click · 5-second timeout per attempt · progress refreshes every second</p>
+              </div>
+              <div className="jobs">
+                <h3>Delivery jobs <span>{jobs.length}</span></h3>
+                {!jobs.length && <p className="muted">Queue a delivery to follow its progress here.</p>}
+                {jobs.map(job => <div className="job" key={job.id}>
+                  <div className="job-heading"><strong>{job.destination === 'demo' ? 'Built-in demo' : job.destination}</strong><span className={`job-status ${job.status}`}>{jobLabels[job.status]}</span></div>
+                  <p className="muted">Job {job.id.slice(0, 8)} · {job.attempt_count}/{job.max_attempts} attempts started</p>
+                  {job.status === 'queued' && <p className="muted">Waiting for a worker. Jobs remain saved while the worker is stopped.</p>}
+                  {job.status === 'retrying' && <p className="muted">Next attempt due {new Date(job.next_attempt_at * 1000).toLocaleTimeString()}</p>}
+                  {job.last_error && <p className="delivery-error">{job.last_error}</p>}
+                </div>)}
               </div>
               <div className="attempts"><h3>Delivery attempts <span>{attempts.length}</span></h3>{!attempts.length ? <p className="muted">No replays yet. Choose a destination and send this event.</p> : attempts.map(attempt => {
                 const delivered = !attempt.error && attempt.status_code !== null && attempt.status_code >= 200 && attempt.status_code < 300
                 return <div className="attempt" key={attempt.id}>
                   <div><span className={`status ${delivered ? '' : 'bad'}`}>{attempt.status_code ?? 'ERR'}</span><strong>{attempt.error ? 'Delivery error' : delivered ? 'Delivered' : 'Rejected'}</strong><span>{attempt.duration_ms} ms · {time(attempt.created_at)}</span></div>
                   <p className="muted">To: {attempt.destination === 'demo' ? 'Built-in demo' : attempt.destination}</p>
+                  {attempt.job_id && <p className="muted">Job {attempt.job_id.slice(0, 8)} · attempt {attempt.attempt_number}</p>}
                   {attempt.error && <p className="delivery-error">{attempt.error}</p>}
                   {attempt.response_body && <code>{attempt.response_body}</code>}
                 </div>
