@@ -7,5 +7,6 @@ __pycache__/
 *.db-wal
 node_modules/
 dist/
+*.tsbuildinfo
 .env
 .DS_Store
