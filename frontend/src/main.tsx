@@ -5,13 +5,17 @@ import './style.css'
 
 type InboxRecord = { id: string; name: string; created_at: string }
 type EventRecord = { id: string; method: string; body: string; headers: Record<string, string>; created_at: string; size_bytes: number }
-type Attempt = { id: string; status_code: number; scenario: string; duration_ms: number; response_body: string; created_at: string }
+type Attempt = { id: string; status_code: number | null; scenario: string; duration_ms: number; response_body: string; created_at: string; destination: string; error: string | null }
+type Destination = { id: string; url: string | null }
 
 async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(path, body === undefined ? undefined : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   })
-  if (!response.ok) throw new Error(`Request failed (${response.status}). Please try again.`)
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}))
+    throw new Error(typeof data.detail === 'string' ? data.detail : `Request failed (${response.status}). Please try again.`)
+  }
   return response.json()
 }
 function pretty(value: string) {
@@ -31,6 +35,8 @@ function App() {
   const [events, setEvents] = useState<EventRecord[]>([])
   const [eventId, setEventId] = useState('')
   const [attempts, setAttempts] = useState<Attempt[]>([])
+  const [destinations, setDestinations] = useState<Destination[]>([])
+  const [destination, setDestination] = useState('demo')
   const [name, setName] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -41,6 +47,7 @@ function App() {
   const endpoint = `${window.location.origin}/hooks/${inboxId}`
 
   useEffect(() => {
+    api<Destination[]>('/api/destinations').then(setDestinations).catch(err => setError(err.message))
     api<InboxRecord[]>('/api/inboxes').then(items => {
       setInboxes(items); setInboxId(items[0]?.id || '')
     }).catch(err => setError(err.message))
@@ -92,7 +99,7 @@ function App() {
   }
   async function replay(scenario: 'success' | 'failure') {
     await perform(async () => {
-      await api(`/api/events/${eventId}/replay`, { scenario })
+      await api(`/api/events/${eventId}/replay`, { scenario, destination })
       setAttempts(await api<Attempt[]>(`/api/events/${eventId}/attempts`))
     })
   }
@@ -130,8 +137,30 @@ function App() {
               <div className="panel-title"><div><h2>Event details</h2><small>{event.id}</small></div><span className="received"><span className="dot"/> Captured</span></div>
               <div className="tabs"><button className={tab === 'payload' ? 'active' : ''} onClick={() => setTab('payload')}>Payload</button><button className={tab === 'headers' ? 'active' : ''} onClick={() => setTab('headers')}>Headers <span>{Object.keys(event.headers).length}</span></button><span>{event.size_bytes} bytes</span></div>
               <pre className="payload">{tab === 'payload' ? pretty(event.body) : JSON.stringify(event.headers, null, 2)}</pre>
-              <div className="replay-box"><div><h3><Play size={15}/> Replay this event</h3><p>Resend the original body to the built-in demo receiver.</p></div><div className="replay-actions"><button disabled={busy} onClick={() => replay('success')}><Play size={14}/> Replay → 200</button><button className="failure" disabled={busy} onClick={() => replay('failure')}><Zap size={14}/> Simulate → 500</button></div></div>
-              <div className="attempts"><h3>Delivery attempts <span>{attempts.length}</span></h3>{!attempts.length ? <p className="muted">No replays yet. Try a successful delivery or simulate a failure.</p> : attempts.map(attempt => <div className="attempt" key={attempt.id}><div><span className={`status ${attempt.status_code >= 400 ? 'bad' : ''}`}>{attempt.status_code}</span><strong>{attempt.scenario === 'success' ? 'Delivered' : 'Simulated failure'}</strong><span>{attempt.duration_ms} ms · {time(attempt.created_at)}</span></div><code>{attempt.response_body}</code></div>)}</div>
+              <div className="replay-box">
+                <h3><Play size={15}/> Replay this event</h3>
+                <p>Resend the original body. Each delivery is saved as a separate attempt.</p>
+                <label className="destination-label" htmlFor="destination">Destination</label>
+                <select id="destination" value={destination} disabled={busy} onChange={e => setDestination(e.target.value)}>
+                  <option value="demo">Built-in demo</option>
+                  {destinations.filter(item => item.id !== 'demo').map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
+                </select>
+                <p className="destination-url">{destination === 'demo' ? 'Runs inside Hooksmith' : destinations.find(item => item.id === destination)?.url}</p>
+                <div className="replay-actions">
+                  <button disabled={busy || !destinations.length} onClick={() => replay('success')}><Play size={14}/>{busy ? 'Working…' : destination === 'demo' ? 'Replay → 200' : 'Send webhook'}</button>
+                  {destination === 'demo' && <button className="failure" disabled={busy} onClick={() => replay('failure')}><Zap size={14}/> Simulate → 500</button>}
+                </div>
+                <p>One delivery per click · 5-second timeout · no automatic retries</p>
+              </div>
+              <div className="attempts"><h3>Delivery attempts <span>{attempts.length}</span></h3>{!attempts.length ? <p className="muted">No replays yet. Choose a destination and send this event.</p> : attempts.map(attempt => {
+                const delivered = !attempt.error && attempt.status_code !== null && attempt.status_code >= 200 && attempt.status_code < 300
+                return <div className="attempt" key={attempt.id}>
+                  <div><span className={`status ${delivered ? '' : 'bad'}`}>{attempt.status_code ?? 'ERR'}</span><strong>{attempt.error ? 'Delivery error' : delivered ? 'Delivered' : 'Rejected'}</strong><span>{attempt.duration_ms} ms · {time(attempt.created_at)}</span></div>
+                  <p className="muted">To: {attempt.destination === 'demo' ? 'Built-in demo' : attempt.destination}</p>
+                  {attempt.error && <p className="delivery-error">{attempt.error}</p>}
+                  {attempt.response_body && <code>{attempt.response_body}</code>}
+                </div>
+              })}</div>
             </>}</div>
           </section>
         </>}

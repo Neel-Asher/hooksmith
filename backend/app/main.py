@@ -1,6 +1,7 @@
 """Hooksmith's local API. Run from backend with uv run uvicorn app.main:app."""
 
 import base64
+import asyncio
 import json
 import os
 import sqlite3
@@ -10,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -19,6 +21,23 @@ from pydantic import BaseModel, Field
 MAX_BODY_BYTES = 256 * 1024
 REDACTED_HEADERS = {"authorization", "cookie", "proxy-authorization", "x-api-key"}
 app = FastAPI(title="Hooksmith", version="0.1.0")
+MAX_RESPONSE_BYTES = 16 * 1024
+DELIVERY_TIMEOUT = 5
+
+
+def destinations():
+    """Only the operator can configure exact destination URLs; clients select IDs."""
+    configured = json.loads(os.environ.get("HOOKSMITH_DESTINATIONS", "{}"))
+    if not isinstance(configured, dict):
+        raise ValueError("HOOKSMITH_DESTINATIONS must be a JSON object")
+    for name, url in configured.items():
+        if not isinstance(url, str) or not name.strip() or name == "demo":
+            raise ValueError("Destination names must be nonempty and cannot be 'demo'")
+        parsed = urlsplit(url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username or parsed.password or parsed.fragment):
+            raise ValueError("Destinations must be HTTP(S) URLs without credentials or fragments")
+    return configured
 
 
 def now():
@@ -43,11 +62,35 @@ def database():
             );
             CREATE TABLE IF NOT EXISTS attempts (
                 id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id),
-                scenario TEXT NOT NULL, status_code INTEGER NOT NULL,
+                scenario TEXT NOT NULL, status_code INTEGER,
                 duration_ms INTEGER NOT NULL, response_body TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL, destination TEXT NOT NULL DEFAULT 'demo',
+                error TEXT
             );
         """)
+        # Upgrade the original schema atomically, preserving existing replay history.
+        connection.execute("BEGIN IMMEDIATE")
+        if "destination" not in {
+            row["name"] for row in connection.execute("PRAGMA table_info(attempts)")
+        }:
+            connection.execute("""
+                CREATE TABLE attempts_new (
+                    id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id),
+                    scenario TEXT NOT NULL, status_code INTEGER,
+                    duration_ms INTEGER NOT NULL, response_body TEXT NOT NULL,
+                    created_at TEXT NOT NULL, destination TEXT NOT NULL DEFAULT 'demo',
+                    error TEXT
+                )
+            """)
+            connection.execute("""
+                INSERT INTO attempts_new
+                (id, event_id, scenario, status_code, duration_ms, response_body, created_at)
+                SELECT id, event_id, scenario, status_code, duration_ms, response_body, created_at
+                FROM attempts
+            """)
+            connection.execute("DROP TABLE attempts")
+            connection.execute("ALTER TABLE attempts_new RENAME TO attempts")
+        connection.commit()
         yield connection
         connection.commit()
     finally:
@@ -60,6 +103,7 @@ class InboxInput(BaseModel):
 
 class ReplayInput(BaseModel):
     scenario: Literal["success", "failure"] = "success"
+    destination: str = "demo"
 
 
 def event_dict(row):
@@ -75,6 +119,13 @@ def event_dict(row):
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/api/destinations")
+def list_destinations():
+    return [{"id": "demo", "url": None}] + [
+        {"id": name, "url": url} for name, url in destinations().items()
+    ]
 
 
 @app.get("/api/inboxes")
@@ -143,28 +194,52 @@ async def replay(event_id: str, payload: ReplayInput):
         event = db.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
     if event is None:
         raise HTTPException(404, "Event not found")
-    # An in-process HTTP receiver makes the first lab deterministic and prevents SSRF.
-    # Only content-type is forwarded; credentials and original signatures are not.
+    configured = destinations()
+    if payload.destination != "demo" and payload.destination not in configured:
+        raise HTTPException(422, "Destination is not configured")
+    if payload.destination != "demo" and payload.scenario != "success":
+        raise HTTPException(422, "Failure simulation is only available for the built-in demo")
+    # Never forward original credentials/signatures or follow redirects.
     content_type = json.loads(event["headers"]).get("content-type", "application/octet-stream")
     started = time.perf_counter()
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://demo"
-    ) as client:
-        response = await client.post(
-            f"/demo/receiver?scenario={payload.scenario}",
-            content=bytes(event["body"]),
-            headers={"content-type": content_type},
-        )
+    status_code, response_body, error = None, "", None
+    is_demo = payload.destination == "demo"
+    url = (f"http://demo/demo/receiver?scenario={payload.scenario}" if is_demo
+           else configured[payload.destination])
+    try:
+        async with asyncio.timeout(DELIVERY_TIMEOUT):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app) if is_demo else None,
+                timeout=DELIVERY_TIMEOUT, follow_redirects=False, trust_env=False,
+            ) as client:
+                async with client.stream(
+                    "POST", url, content=bytes(event["body"]),
+                    headers={"content-type": content_type, "x-hooksmith-event-id": event_id},
+                ) as response:
+                    status_code = response.status_code
+                    preview = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=4096):
+                        preview.extend(chunk[:MAX_RESPONSE_BYTES + 1 - len(preview)])
+                        if len(preview) > MAX_RESPONSE_BYTES:
+                            break
+                    response_body = bytes(preview[:MAX_RESPONSE_BYTES]).decode("utf-8", errors="replace")
+                    if len(preview) > MAX_RESPONSE_BYTES:
+                        response_body += "\n[response truncated]"
+    except (TimeoutError, httpx.TimeoutException):
+        error = "Delivery timed out after 5 seconds; the receiver may still have processed it."
+    except httpx.RequestError:
+        error = "Network delivery failed; check that the receiver is running and reachable."
     attempt = {
         "id": uuid4().hex, "event_id": event_id, "scenario": payload.scenario,
-        "status_code": response.status_code,
+        "status_code": status_code,
         "duration_ms": round((time.perf_counter() - started) * 1000),
-        "response_body": response.text, "created_at": now(),
+        "response_body": response_body, "created_at": now(),
+        "destination": payload.destination, "error": error,
     }
     with database() as db:
         db.execute(
             "INSERT INTO attempts VALUES (:id, :event_id, :scenario, :status_code, "
-            ":duration_ms, :response_body, :created_at)", attempt
+            ":duration_ms, :response_body, :created_at, :destination, :error)", attempt
         )
     return attempt
 
